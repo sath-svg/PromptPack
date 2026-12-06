@@ -27,7 +27,7 @@ export interface Env {
   ENVIRONMENT: string;
   CONVEX_URL: string;
   ALLOWED_ORIGINS: string;
-  OLLAMA_URL: string;
+  OLLAMA_URL?: string; // Unset since the server Ollama was retired (6 Dec 2026).
   GROQ_API_KEY: string;
   // Clerk (legacy, active until cutover)
   OPENROUTER_API_KEY: string;
@@ -59,6 +59,77 @@ const GROQ_LEGACY_MODEL_MAP: Record<string, string> = {
 const GROQ_MIN_MAX_TOKENS = 1024;
 function groqParams(maxTokens: number): { max_tokens: number; reasoning_effort: "low" } {
   return { max_tokens: Math.max(maxTokens, GROQ_MIN_MAX_TOKENS), reasoning_effort: "low" };
+}
+
+// Prompt-header classifier for /classify and /classify-website. OpenRouter
+// first (the server's Ollama was retired on 6 Dec 2026), then Groq, then
+// Ollama only if OLLAMA_URL is still set. Returns null when all fail.
+const CLASSIFY_OPENROUTER_MODEL = "meta-llama/llama-3.1-8b-instruct";
+async function classifyHeader(env: Env, systemPrompt: string, promptSnippet: string): Promise<string | null> {
+  const messages = [
+    { role: "system", content: systemPrompt },
+    { role: "user", content: `Prompt to classify:\n${promptSnippet}` },
+  ];
+  if (env.OPENROUTER_API_KEY) {
+    try {
+      const res = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${env.OPENROUTER_API_KEY}`,
+          "HTTP-Referer": "https://skillset.so",
+          "X-Title": "Skillset",
+        },
+        body: JSON.stringify({ model: CLASSIFY_OPENROUTER_MODEL, messages, max_tokens: 20, temperature: 0.3 }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as any;
+        const text = data?.choices?.[0]?.message?.content;
+        if (typeof text === "string" && text.trim()) return text;
+      } else {
+        console.error("[classify] OpenRouter failed:", res.status, await res.text());
+      }
+    } catch (e) {
+      console.error("[classify] OpenRouter error:", e);
+    }
+  }
+  const groqKey = getGroqApiKey(env);
+  if (groqKey) {
+    try {
+      const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${groqKey}` },
+        body: JSON.stringify({ model: GROQ_SMALL_MODEL, messages, ...groqParams(20), temperature: 0.3 }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as any;
+        const text = data?.choices?.[0]?.message?.content;
+        if (typeof text === "string" && text.trim()) return text;
+      } else {
+        console.error("[classify] Groq failed:", res.status, await res.text());
+      }
+    } catch (e) {
+      console.error("[classify] Groq error:", e);
+    }
+  }
+  if (env.OLLAMA_URL) {
+    try {
+      const res = await fetch(`${env.OLLAMA_URL}/api/generate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: "llama3.2",
+          prompt: `${systemPrompt}\n\nPrompt to classify:\n${promptSnippet}`,
+          stream: false,
+          options: { temperature: 0.3, num_predict: 10 },
+        }),
+      });
+      if (res.ok) return ((await res.json()) as { response: string }).response;
+    } catch (e) {
+      console.error("[classify] Ollama error:", e);
+    }
+  }
+  return null;
 }
 
 // Model gating: Pro users get the bigger model, free users get the smaller one
@@ -2400,7 +2471,7 @@ How they want AI responses formatted. Constraints, formatting preferences.
         }));
       }
 
-      // Classify prompt using Ollama (POST /classify)
+      // Classify prompt (POST /classify)
       // Uses userId in request body for rate limiting (no token auth required)
       // Security is handled by rate limits: 50/day free, 500/day pro
       if (path === "/classify" && method === "POST") {
@@ -2430,14 +2501,6 @@ How they want AI responses formatted. Constraints, formatting preferences.
             }));
           }
 
-          // Get Ollama server URL from environment variable
-          const ollamaUrl = env.OLLAMA_URL;
-          if (!ollamaUrl) {
-            return addCors(new Response(JSON.stringify({ error: "Ollama server not configured" }), {
-              status: 500,
-              headers: { "Content-Type": "application/json" },
-            }));
-          }
 
           // Check cache first (before rate limiting to allow cached responses)
           const maxWords = body.maxWords || 2;
@@ -2513,7 +2576,7 @@ How they want AI responses formatted. Constraints, formatting preferences.
             }));
           }
 
-          // === CALL OLLAMA ===
+          // === CLASSIFY (OpenRouter, then Groq) ===
           const systemPrompt = `You are a prompt classifier. Given a user's prompt, generate a concise header of ${maxWords} words maximum that describes what the prompt is asking for. Examples:
 - "Summarize how company makes money..." → "Executive Summary"
 - "Assess revenue predictability..." → "Revenue Quality"
@@ -2522,38 +2585,17 @@ How they want AI responses formatted. Constraints, formatting preferences.
 
 Respond with ONLY the header text, nothing else. Keep it ${maxWords} words or less.`;
 
-          const ollamaResponse = await fetch(`${ollamaUrl}/api/generate`, {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-            },
-            body: JSON.stringify({
-              model: "llama3.2",
-              prompt: `${systemPrompt}\n\nPrompt to classify:\n${promptSnippet}`, // Limit to 500 chars for performance
-              stream: false,
-              options: {
-                temperature: 0.3, // Lower temperature for more consistent results
-                num_predict: 10,  // Max 10 tokens for header
-              }
-            }),
-          });
-
-          if (!ollamaResponse.ok) {
-            const errorText = await ollamaResponse.text();
-            console.error("Ollama API error:", errorText);
+          const rawHeader = await classifyHeader(env, systemPrompt, promptSnippet);
+          if (!rawHeader) {
             return addCors(new Response(JSON.stringify({
               error: "Classification failed",
-              details: errorText
             }), {
               status: 500,
               headers: { "Content-Type": "application/json" },
             }));
           }
 
-          const ollamaData = await ollamaResponse.json() as { response: string };
-
-          // Extract and clean the header (remove quotes, trim, limit words)
-          let header = ollamaData.response
+          let header = rawHeader
             .replace(/^["']|["']$/g, '') // Remove surrounding quotes
             .trim();
 
@@ -2616,16 +2658,6 @@ Respond with ONLY the header text, nothing else. Keep it ${maxWords} words or le
             }));
           }
 
-          // Prefer Groq Llama 3.1 8B (fast, free-tier). Fall back to
-          // Ollama if Groq not configured.
-          const groqKey = getGroqApiKey(env);
-          const ollamaUrl = env.OLLAMA_URL;
-          if (!groqKey && !ollamaUrl) {
-            return addCors(new Response(JSON.stringify({ error: "No classifier configured (Groq or Ollama)" }), {
-              status: 500,
-              headers: { "Content-Type": "application/json" },
-            }));
-          }
 
           // Check cache first
           const maxWords = body.maxWords || 2;
@@ -2681,7 +2713,6 @@ Respond with ONLY the header text, nothing else. Keep it ${maxWords} words or le
             }));
           }
 
-          // Call Ollama
           const systemPrompt = `You are a prompt classifier. Given a user's prompt, generate a concise header of ${maxWords} words maximum that describes what the prompt is asking for. Examples:
 - "Summarize how company makes money..." → "Executive Summary"
 - "Assess revenue predictability..." → "Revenue Quality"
@@ -2690,55 +2721,7 @@ Respond with ONLY the header text, nothing else. Keep it ${maxWords} words or le
 
 Respond with ONLY the header text, nothing else. Keep it ${maxWords} words or less.`;
 
-          // Try Groq first (Llama 3.1 8B Instant — fast + free tier)
-          let rawHeader: string | null = null;
-
-          if (groqKey) {
-            const groqResp = await fetch("https://api.groq.com/openai/v1/chat/completions", {
-              method: "POST",
-              headers: {
-                "Content-Type": "application/json",
-                Authorization: `Bearer ${groqKey}`,
-              },
-              body: JSON.stringify({
-                model: GROQ_SMALL_MODEL,
-                messages: [
-                  { role: "system", content: systemPrompt },
-                  { role: "user", content: `Prompt to classify:\n${promptSnippet}` },
-                ],
-                ...groqParams(20),
-                temperature: 0.3,
-              }),
-            });
-
-            if (groqResp.ok) {
-              const groqData = (await groqResp.json()) as any;
-              rawHeader = groqData?.choices?.[0]?.message?.content ?? null;
-            } else {
-              console.error("[classify-website] Groq failed:", await groqResp.text());
-            }
-          }
-
-          // Fall back to Ollama if Groq missing/failed
-          if (!rawHeader && ollamaUrl) {
-            const ollamaResponse = await fetch(`${ollamaUrl}/api/generate`, {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                model: "llama3.2",
-                prompt: `${systemPrompt}\n\nPrompt to classify:\n${promptSnippet}`,
-                stream: false,
-                options: {
-                  temperature: 0.3,
-                  num_predict: 10,
-                }
-              }),
-            });
-            if (ollamaResponse.ok) {
-              const ollamaData = (await ollamaResponse.json()) as { response: string };
-              rawHeader = ollamaData.response;
-            }
-          }
+          const rawHeader = await classifyHeader(env, systemPrompt, promptSnippet);
 
           if (!rawHeader) {
             return addCors(new Response(JSON.stringify({
